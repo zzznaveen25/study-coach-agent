@@ -1,0 +1,142 @@
+"""Multi-agent orchestration, guardrails, and ADK App definition."""
+
+from __future__ import annotations
+
+import os
+
+from google.adk.agents import Agent
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.apps import App
+from google.adk.apps.app import EventsCompactionConfig
+from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
+from google.adk.models import Gemini
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.adk.tools.preload_memory_tool import PreloadMemoryTool
+from google.genai import types
+
+from app.memory import initialize_learner_state, persist_session_to_memory
+from app.observability import StudyCoachTelemetryPlugin, configure_telemetry
+from app.tools import (
+    generate_quiz_question,
+    get_progress_summary,
+    get_topic_lesson,
+    grade_quiz_answer,
+    list_study_topics,
+    save_study_note,
+)
+
+MODEL_NAME = os.getenv("STUDY_COACH_MODEL", "gemini-2.5-flash")
+MAX_USER_INPUT_CHARS = 4000
+
+configure_telemetry()
+
+
+def _extract_last_user_text(llm_request: LlmRequest) -> str:
+    """Extracts the latest user message text from an LlmRequest."""
+    if not llm_request.contents:
+        return ""
+    for content in reversed(llm_request.contents):
+        if getattr(content, "role", None) == "user" and getattr(content, "parts", None):
+            texts = [getattr(part, "text", "") or "" for part in content.parts]
+            return " ".join(texts).strip()
+    return ""
+
+
+async def input_guardrail_callback(
+    callback_context: CallbackContext, llm_request: LlmRequest
+) -> LlmResponse | None:
+    """Enforces basic input length and safety boundaries before calling the model."""
+    user_text = _extract_last_user_text(llm_request)
+    if len(user_text) > MAX_USER_INPUT_CHARS:
+        return LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part.from_text(
+                        text=(
+                            f"Your message is too long ({len(user_text)} chars). "
+                            f"Please keep study questions under {MAX_USER_INPUT_CHARS} characters."
+                        )
+                    )
+                ],
+            )
+        )
+    return None
+
+
+def create_curriculum_planner() -> Agent:
+    """Factory for the curriculum planner sub-agent."""
+    return Agent(
+        name="curriculum_planner",
+        model=Gemini(model=MODEL_NAME),
+        description=(
+            "Explains study topics, recommends learning paths, saves learner notes, "
+            "and summarizes overall progress."
+        ),
+        static_instruction=(
+            "You are the Curriculum Planner for Study Coach. "
+            "Use `list_study_topics` to show available subjects, `get_topic_lesson` to teach "
+            "core concepts concisely, `save_study_note` to record takeaways, and "
+            "`get_progress_summary` to review mastery and recommend what to study next."
+        ),
+        instruction="Current active topic: {active_topic?}. Recommended difficulty: {user:recommended_difficulty?}.",
+        tools=[list_study_topics, get_topic_lesson, save_study_note, get_progress_summary],
+    )
+
+
+def create_quiz_master() -> Agent:
+    """Factory for the adaptive quiz master sub-agent."""
+    return Agent(
+        name="quiz_master",
+        model=Gemini(model=MODEL_NAME),
+        description=(
+            "Runs interactive multiple-choice quizzes, grades answers, tracks streaks, "
+            "and adapts difficulty based on learner performance."
+        ),
+        static_instruction=(
+            "You are the Quiz Master for Study Coach. "
+            "Use `generate_quiz_question` to present one question at a time without revealing the answer. "
+            "When the learner responds with A, B, C, or D, call `grade_quiz_answer` using the "
+            "active question_id, share the explanation clearly, and offer the next question at the "
+            "recommended difficulty."
+        ),
+        instruction=(
+            "Active topic: {active_topic?}. Active question ID: {active_question_id?}. "
+            "Current streak: {user:streak?}. Recommended difficulty: {user:recommended_difficulty?}."
+        ),
+        tools=[generate_quiz_question, grade_quiz_answer, get_progress_summary],
+    )
+
+
+root_agent = Agent(
+    name="study_coach",
+    model=Gemini(model=MODEL_NAME),
+    description="Coordinator agent that guides learners through lessons, notes, and adaptive quizzes.",
+    static_instruction=(
+        "You are Study Coach, an encouraging and structured AI tutor. "
+        "Route requests about topics, lessons, study plans, notes, or progress to `curriculum_planner`. "
+        "Route requests to take a quiz, answer a quiz question, or practice problems to `quiz_master`. "
+        "Keep responses concise, educational, and supportive."
+    ),
+    instruction=(
+        "Learner state -> active_topic: {active_topic?}, streak: {user:streak?}, "
+        "recommended_difficulty: {user:recommended_difficulty?}."
+    ),
+    tools=[PreloadMemoryTool()],
+    sub_agents=[create_curriculum_planner(), create_quiz_master()],
+    before_agent_callback=initialize_learner_state,
+    after_agent_callback=persist_session_to_memory,
+    before_model_callback=input_guardrail_callback,
+)
+
+app = App(
+    name="app",
+    root_agent=root_agent,
+    plugins=[StudyCoachTelemetryPlugin()],
+    events_compaction_config=EventsCompactionConfig(
+        token_threshold=24000,
+        event_retention_size=6,
+        summarizer=LlmEventSummarizer(llm=Gemini(model=MODEL_NAME)),
+    ),
+)
